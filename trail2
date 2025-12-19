@@ -1,0 +1,226 @@
+#include <WiFi.h>
+#include <WebServer.h>
+#include <ArduinoOTA.h>
+
+/* ===================== PIN DEFINITIONS ===================== */
+// Hall sensors
+#define HALL_OFF_PIN    25   // S1
+#define HALL_LEFT_PIN   26   // S2
+#define HALL_RIGHT_PIN  27   // S3
+
+// Manual buttons
+#define BTN_LEFT_PIN    14
+#define BTN_RIGHT_PIN   13
+
+// Motor control
+#define MOTOR_A_PIN     32
+#define MOTOR_B_PIN     33
+
+// Current sensor
+#define CURRENT_SENSOR_PIN 34
+
+/* ===================== CURRENT SETTINGS ===================== */
+#define CURRENT_ZERO_VOLTAGE 1.65
+#define CURRENT_SENSITIVITY  0.066   // ACS712-30A
+#define MAX_MOTOR_CURRENT   12.0
+
+/* ===================== TIMING ===================== */
+#define MOTOR_TIMEOUT_MS    15000
+#define JAM_RETRY_DELAY_MS  1000
+
+/* ===================== WIFI ===================== */
+const char* ssid = "YOUR_SSID";
+const char* password = "YOUR_PASSWORD";
+
+/* ===================== GLOBALS ===================== */
+WebServer server(80);
+
+enum ValvePosition {
+  POS_UNKNOWN,
+  POS_OFF,
+  POS_LEFT,
+  POS_RIGHT
+};
+
+ValvePosition currentPos = POS_UNKNOWN;
+bool faultLatched = false;
+
+/* ===================== UTILITY ===================== */
+const char* posToString(ValvePosition p) {
+  switch (p) {
+    case POS_OFF: return "OFF";
+    case POS_LEFT: return "LEFT OPEN";
+    case POS_RIGHT: return "RIGHT OPEN";
+    default: return "UNKNOWN";
+  }
+}
+
+/* ===================== HARDWARE ===================== */
+void stopMotor() {
+  digitalWrite(MOTOR_A_PIN, LOW);
+  digitalWrite(MOTOR_B_PIN, LOW);
+  Serial.println("[MOTOR] STOPPED");
+}
+
+void driveLeft() {
+  digitalWrite(MOTOR_A_PIN, HIGH);
+  digitalWrite(MOTOR_B_PIN, LOW);
+  Serial.println("[MOTOR] DRIVING LEFT");
+}
+
+void driveRight() {
+  digitalWrite(MOTOR_A_PIN, LOW);
+  digitalWrite(MOTOR_B_PIN, HIGH);
+  Serial.println("[MOTOR] DRIVING RIGHT");
+}
+
+/* ===================== CURRENT ===================== */
+float readMotorCurrent() {
+  int raw = analogRead(CURRENT_SENSOR_PIN);
+  float voltage = (raw / 4095.0) * 3.3;
+  return abs((voltage - CURRENT_ZERO_VOLTAGE) / CURRENT_SENSITIVITY);
+}
+
+/* ===================== POSITION ===================== */
+ValvePosition readValvePosition() {
+  bool off = digitalRead(HALL_OFF_PIN);
+  bool left = digitalRead(HALL_LEFT_PIN);
+  bool right = digitalRead(HALL_RIGHT_PIN);
+
+  if (off && !left && !right) return POS_OFF;
+  if (!off && left && !right) return POS_LEFT;
+  if (!off && !left && right) return POS_RIGHT;
+
+  return POS_UNKNOWN;
+}
+
+/* ===================== MOVEMENT ===================== */
+bool moveToPosition(ValvePosition target) {
+  if (faultLatched) {
+    Serial.println("[FAULT] Operation blocked");
+    return false;
+  }
+
+  Serial.printf("[CMD] Move to %s\n", posToString(target));
+  unsigned long start = millis();
+
+  if (target == POS_LEFT) driveLeft();
+  else if (target == POS_RIGHT) driveRight();
+  else {
+    driveLeft(); delay(100);
+  }
+
+  while (true) {
+    ValvePosition pos = readValvePosition();
+    float current = readMotorCurrent();
+
+    if (pos == target) {
+      Serial.println("[OK] Target position reached");
+      stopMotor();
+      currentPos = pos;
+      return true;
+    }
+
+    if (current >= MAX_MOTOR_CURRENT) {
+      Serial.printf("[FAULT] Overcurrent %.2fA\n", current);
+      stopMotor();
+      return false;
+    }
+
+    if (millis() - start > MOTOR_TIMEOUT_MS) {
+      Serial.println("[FAULT] Motor timeout");
+      stopMotor();
+      return false;
+    }
+
+    delay(5);
+  }
+}
+
+/* ===================== JAM HANDLING ===================== */
+void handleJam(ValvePosition target) {
+  Serial.println("[JAM] Attempting recovery");
+
+  ValvePosition opposite =
+    (target == POS_LEFT) ? POS_RIGHT :
+    (target == POS_RIGHT) ? POS_LEFT : POS_UNKNOWN;
+
+  if (opposite == POS_UNKNOWN) {
+    faultLatched = true;
+    return;
+  }
+
+  delay(JAM_RETRY_DELAY_MS);
+  Serial.println("[JAM] Reversing direction");
+
+  if (!moveToPosition(opposite)) {
+    Serial.println("[FAULT] Jam persists. Stopping.");
+    faultLatched = true;
+  }
+}
+
+/* ===================== WEB ===================== */
+void handleRoot() {
+  server.send(200, "text/html",
+    "<h2>Valve Control</h2>"
+    "<button onclick=\"fetch('/left')\">Left On</button><br><br>"
+    "<button onclick=\"fetch('/off')\">Center Off</button><br><br>"
+    "<button onclick=\"fetch('/right')\">Right On</button>");
+}
+
+void setupWeb() {
+  server.on("/", handleRoot);
+  server.on("/left", []() { if (!moveToPosition(POS_LEFT)) handleJam(POS_LEFT); server.send(200); });
+  server.on("/right", []() { if (!moveToPosition(POS_RIGHT)) handleJam(POS_RIGHT); server.send(200); });
+  server.on("/off", []() { if (!moveToPosition(POS_OFF)) handleJam(POS_OFF); server.send(200); });
+  server.begin();
+}
+
+/* ===================== SETUP ===================== */
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(HALL_OFF_PIN, INPUT);
+  pinMode(HALL_LEFT_PIN, INPUT);
+  pinMode(HALL_RIGHT_PIN, INPUT);
+  pinMode(BTN_LEFT_PIN, INPUT_PULLUP);
+  pinMode(BTN_RIGHT_PIN, INPUT_PULLUP);
+  pinMode(MOTOR_A_PIN, OUTPUT);
+  pinMode(MOTOR_B_PIN, OUTPUT);
+
+  analogReadResolution(12);
+  analogSetAttenuation(ADC_11db);
+
+  stopMotor();
+  delay(200);
+
+  currentPos = readValvePosition();
+  Serial.printf("[BOOT] Current Position: %s\n", posToString(currentPos));
+
+  WiFi.begin(ssid, password);
+  Serial.print("[WIFI] Connecting");
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500); Serial.print(".");
+  }
+  Serial.println("\n[WIFI] Connected");
+
+  ArduinoOTA.begin();
+  setupWeb();
+}
+
+/* ===================== LOOP ===================== */
+void loop() {
+  ArduinoOTA.handle();
+  server.handleClient();
+
+  ValvePosition cmd = POS_UNKNOWN;
+  if (!digitalRead(BTN_LEFT_PIN) && !digitalRead(BTN_RIGHT_PIN)) cmd = POS_OFF;
+  else if (!digitalRead(BTN_LEFT_PIN)) cmd = POS_LEFT;
+  else if (!digitalRead(BTN_RIGHT_PIN)) cmd = POS_RIGHT;
+
+  if (cmd != POS_UNKNOWN && cmd != currentPos) {
+    if (!moveToPosition(cmd)) handleJam(cmd);
+  }
+
+  delay(50);
+}
